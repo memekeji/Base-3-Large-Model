@@ -74,17 +74,6 @@ python run_train.py
 python run_production_pretrain.py
 ```
 
-## 开源发布说明
-
-为避免误传大文件、训练产物、缓存和本地输出，以下内容不应提交到公开仓库：
-
-- `checkpoints_*` 目录
-- `data` 目录中的原始或下载数据
-- `outputs` 目录中的生成结果
-- `__pycache__` 和 `*.pyc`
-- `*.pt`、`*.pth`、`*.ckpt`、`*.safetensors` 等模型权重文件
-- 本地环境配置、密钥和临时文件
-
 ## 许可证
 
 本项目使用 Apache License 2.0 开源，详见 `LICENSE`。
