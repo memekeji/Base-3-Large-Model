@@ -87,4 +87,4 @@ python run_production_pretrain.py
 
 ## 许可证
 
-本项目使用 MIT License 开源，详见 `LICENSE`。
+本项目使用 Apache License 2.0 开源，详见 `LICENSE`。
