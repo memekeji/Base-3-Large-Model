@@ -7,19 +7,10 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from html import unescape
 from pathlib import Path
 from typing import Dict, Iterable, List
 
-_ALLOWED_LICENSES = {
-    "cc0": "cc0",
-    "public domain": "public-domain",
-    "public-domain": "public-domain",
-    "pd": "public-domain",
-    "cc by": "cc-by",
-    "cc-by": "cc-by",
-    "cc by-sa": "cc-by-sa",
-    "cc-by-sa": "cc-by-sa",
-}
 _VIDEO_EXTS = {".mp4", ".webm", ".ogv", ".mov"}
 
 
@@ -30,8 +21,8 @@ def build_argparser() -> argparse.ArgumentParser:
     p.add_argument("--label", type=str, default="wikimedia-video")
     p.add_argument("--max-videos", type=int, default=8)
     p.add_argument("--min-bytes", type=int, default=100_000)
+    p.add_argument("--max-bytes", type=int, default=50_000_000)
     p.add_argument("--delay", type=float, default=1.5)
-    p.add_argument("--retry-delay", type=float, default=15.0)
     return p
 
 
@@ -45,13 +36,13 @@ def api_get(params: Dict[str, str]) -> Dict:
 
 
 def normalize_license(value: str) -> str:
-    text = re.sub(r"\s+", " ", value.strip().lower())
-    text = text.replace("creative commons ", "cc ")
-    text = re.sub(r"\s*[-–—]\s*", "-", text)
-    for key, normalized in _ALLOWED_LICENSES.items():
-        if key in text:
-            return normalized
-    return ""
+    text = re.sub(r"[\s_–—-]+", "-", value.strip().lower()).removeprefix("creative-commons-")
+    if re.fullmatch(r"(?:cc0|cc-zero)(?:-1\.0)?", text):
+        return "cc0"
+    if text in {"public-domain", "pd", "pdm"}:
+        return "public-domain"
+    license_id = re.fullmatch(r"(?:cc-)?(by(?:-sa)?)(?:-\d+\.\d+)?", text)
+    return f"cc-{license_id[1]}" if license_id else ""
 
 
 def safe_name(title: str, fallback: str) -> str:
@@ -66,7 +57,7 @@ def iter_candidates(query: str, limit: int) -> Iterable[Dict]:
         "generator": "search",
         "gsrsearch": query,
         "gsrnamespace": "6",
-        "gsrlimit": str(max(limit * 4, 20)),
+        "gsrlimit": str(min(50, max(limit * 4, 20))),
         "prop": "imageinfo",
         "iiprop": "url|mime|size|extmetadata",
     })
@@ -82,11 +73,11 @@ def iter_candidates(query: str, limit: int) -> Iterable[Dict]:
         if not mime.startswith("video/") and ext not in _VIDEO_EXTS:
             continue
         meta = info.get("extmetadata") or {}
-        license_raw = " ".join(
-            str((meta.get(k) or {}).get("value", ""))
-            for k in ("LicenseShortName", "UsageTerms", "License")
-        )
-        license_name = normalize_license(license_raw)
+        short_name = str((meta.get("LicenseShortName") or {}).get("value", ""))
+        license_id = str((meta.get("License") or {}).get("value", ""))
+        license_name = normalize_license(short_name or license_id)
+        if license_id and normalize_license(license_id) != license_name:
+            continue
         if not license_name:
             continue
         yield {
@@ -96,29 +87,33 @@ def iter_candidates(query: str, limit: int) -> Iterable[Dict]:
             "license": license_name,
             "source_url": "https://commons.wikimedia.org/wiki/" + urllib.parse.quote(str(page.get("title", "")).replace(" ", "_")),
             "artist": str((meta.get("Artist") or {}).get("value", "")),
-            "license_raw": license_raw,
+            "license_raw": short_name or license_id,
+            "license_url": str((meta.get("LicenseUrl") or {}).get("value", "")),
+            "source_description": " ".join(unescape(re.sub(r"<[^>]*>", " ", str(
+                (meta.get("ImageDescription") or {}).get("value", "")
+            ))).split()),
         }
 
 
-def download(url: str, path: Path, retry_delay: float) -> int:
+def download(url: str, path: Path, expected_size: int) -> None:
     req = urllib.request.Request(url, headers={"User-Agent": "self-developed-video-model-dataset-builder/1.0"})
-    for attempt in range(2):
-        try:
-            with urllib.request.urlopen(req, timeout=120) as resp, open(path, "wb") as f:
-                total = 0
-                while True:
-                    chunk = resp.read(1024 * 1024)
-                    if not chunk:
-                        break
-                    f.write(chunk)
-                    total += len(chunk)
-                return total
-        except urllib.error.HTTPError as exc:
-            if exc.code == 429 and attempt == 0:
-                time.sleep(retry_delay)
-                continue
-            raise
-    return 0
+    partial = path.with_suffix(path.suffix + ".part")
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp, partial.open("xb") as output:
+            remaining = expected_size
+            while chunk := resp.read(min(remaining + 1, 1024 * 1024)):
+                remaining -= len(chunk)
+                if remaining < 0:
+                    raise ValueError("Download exceeds the declared size")
+                output.write(chunk)
+            if remaining:
+                raise ValueError("Incomplete download")
+        partial.replace(path)
+    except FileExistsError:
+        raise
+    except BaseException:
+        partial.unlink(missing_ok=True)
+        raise
 
 
 def load_manifest_paths(manifest: Path) -> set[str]:
@@ -139,6 +134,8 @@ def load_manifest_paths(manifest: Path) -> set[str]:
 
 def main() -> None:
     args = build_argparser().parse_args()
+    if not 0 < args.min_bytes <= args.max_bytes or args.max_videos <= 0:
+        raise SystemExit("Require 0 < --min-bytes <= --max-bytes and positive --max-videos")
     root = Path(args.output)
     target_dir = root / args.label
     target_dir.mkdir(parents=True, exist_ok=True)
@@ -150,6 +147,8 @@ def main() -> None:
         for item in iter_candidates(args.query, args.max_videos):
             if count >= args.max_videos:
                 break
+            if not args.min_bytes <= item["size"] <= args.max_bytes:
+                continue
             if item["url"] in seen:
                 continue
             seen.add(item["url"])
@@ -163,15 +162,16 @@ def main() -> None:
                 count += 1
                 print(f"已存在 {count}/{args.max_videos}: {dst.name}")
                 continue
+            if dst.exists():
+                print(f"跳过未记录的同名文件：{dst.name}")
+                continue
             try:
-                size = download(item["url"], dst, args.retry_delay)
+                download(item["url"], dst, item["size"])
             except Exception as exc:
-                dst.unlink(missing_ok=True)
+                if isinstance(exc, urllib.error.HTTPError) and exc.code == 429:
+                    raise SystemExit("Wikimedia 限流：当前批次已停止，已下载的素材已保留。") from exc
                 print(f"跳过下载失败：{item['title']}，原因：{exc}")
                 time.sleep(args.delay)
-                continue
-            if size < args.min_bytes:
-                dst.unlink(missing_ok=True)
                 continue
             record = {
                 "path": rel_path,
@@ -183,6 +183,8 @@ def main() -> None:
                 "source_url": item["source_url"],
                 "author": item["artist"],
                 "license_raw": item["license_raw"],
+                "license_url": item["license_url"],
+                "source_description": item["source_description"],
             }
             mf.write(json.dumps(record, ensure_ascii=False) + "\n")
             mf.flush()

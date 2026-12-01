@@ -1,6 +1,7 @@
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence
 import json
+import math
 import os
 
 import torch
@@ -20,9 +21,17 @@ class VideoFolderDataset(Dataset):
         max_videos: Optional[int] = None,
         require_license: bool = True,
         allowed_licenses: Optional[Sequence[str]] = None,
+        image_width: Optional[int] = None,
+        clip_fps: Optional[float] = None,
+        require_caption: bool = False,
     ):
+        if clip_fps is not None and (not math.isfinite(clip_fps) or clip_fps <= 0):
+            raise ValueError("clip_fps must be positive and finite")
         self.root = Path(root)
         self.image_size = image_size
+        self.image_width = image_width
+        self.clip_fps = clip_fps
+        self.require_caption = require_caption
         self.num_frames = num_frames
         self.require_license = require_license
         self.allowed_licenses = {x.lower() for x in (allowed_licenses or [])}
@@ -62,13 +71,13 @@ class VideoFolderDataset(Dataset):
         if item is None:
             return False
         license_name = str(item.get("license", "")).strip().lower()
-        commercial = bool(item.get("commercial_use", False))
-        train_allowed = bool(item.get("training_allowed", False))
+        commercial = item.get("commercial_use") is True
+        train_allowed = item.get("training_allowed") is True
         if self.allowed_licenses and license_name not in self.allowed_licenses:
             return False
         return commercial and train_allowed
 
-    def _scan(self, max_videos: Optional[int]) -> List[Dict[str, Path]]:
+    def _scan(self, max_videos: Optional[int]) -> List[Dict[str, Path | str]]:
         if not self.root.exists():
             return []
         files = sorted(p for p in self.root.rglob("*") if p.is_file() and p.suffix.lower() in _VIDEO_EXTS)
@@ -78,7 +87,11 @@ class VideoFolderDataset(Dataset):
                 continue
             rel = path.relative_to(self.root)
             label = rel.parts[0] if len(rel.parts) > 1 else path.stem
-            samples.append({"path": path, "label": label})
+            caption = self.license_index.get(rel.as_posix().lower(), {}).get("caption")
+            caption = caption.strip() if isinstance(caption, str) else ""
+            if self.require_caption and not caption:
+                raise ValueError(f"Missing caption: {rel.as_posix()}")
+            samples.append({"path": path, "label": caption or label})
             if max_videos is not None and len(samples) >= max_videos:
                 break
         return samples
@@ -89,7 +102,8 @@ class VideoFolderDataset(Dataset):
     def __getitem__(self, index: int) -> Dict[str, torch.Tensor]:
         item = self.samples[index]
         video = self._read_video(item["path"])
-        video = self._sample_frames(video)
+        if self.clip_fps is None:
+            video = self._sample_frames(video)
         video = self._resize(video)
         video = video.float().div(127.5).sub(1.0).clamp(-1.0, 1.0)
         return {"video": video, "text": item["label"]}
@@ -97,44 +111,43 @@ class VideoFolderDataset(Dataset):
     def _read_video(self, path: Path) -> torch.Tensor:
         video_path = os.fsdecode(path)
         try:
-            from torchvision.io import read_video
-
-            frames, _, _ = read_video(video_path, pts_unit="sec", output_format="TCHW")
-            if frames.numel() > 0:
-                return frames
-        except Exception:
-            pass
-        try:
             import cv2
 
             cap = cv2.VideoCapture(video_path)
             if not cap.isOpened():
                 cap.release()
                 raise RuntimeError("OpenCV 无法打开视频")
-            total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
-            if total > 0:
-                indices = torch.linspace(0, max(total - 1, 0), self.num_frames).round().long().tolist()
+            try:
+                total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+                indices = torch.linspace(0, total - 1, self.num_frames).round().long().tolist() if total > 0 else None
+                if self.clip_fps is not None:
+                    # ponytail: nominal FPS assumes CFR input; normalize VFR sources before training.
+                    fps = cap.get(cv2.CAP_PROP_FPS)
+                    if not math.isfinite(fps) or fps <= 0 or fps + 0.05 < self.clip_fps:
+                        raise RuntimeError(f"source FPS {fps:g} is below the requested {self.clip_fps:g}")
+                    offsets = torch.arange(self.num_frames, dtype=torch.float64).mul_(fps / self.clip_fps).round().long()
+                    starts = total - offsets[-1].item()
+                    if starts <= 0:
+                        raise RuntimeError("clip too short for the requested frame count and FPS")
+                    indices = (offsets + torch.randint(starts, ()).item()).tolist()
                 frames = []
-                for idx in indices:
-                    cap.set(cv2.CAP_PROP_POS_FRAMES, int(idx))
-                    ok, frame = cap.read()
-                    if not ok or frame is None:
-                        continue
-                    frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-                    frames.append(torch.from_numpy(frame).permute(2, 0, 1).contiguous())
-            else:
-                frames = []
-                while len(frames) < self.num_frames and cap.isOpened():
+                for index in range(self.num_frames):
+                    if indices is not None:
+                        cap.set(cv2.CAP_PROP_POS_FRAMES, indices[index])
                     ok, frame = cap.read()
                     if not ok or frame is None:
                         break
                     frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
                     frames.append(torch.from_numpy(frame).permute(2, 0, 1).contiguous())
-            cap.release()
+            finally:
+                cap.release()
+            if self.clip_fps is not None and len(frames) != self.num_frames:
+                raise RuntimeError("could not decode every requested clip frame")
             if frames:
                 return torch.stack(frames)
-        except Exception:
-            pass
+        except Exception as exc:
+            if self.clip_fps is not None:
+                raise RuntimeError(f"Cannot load fixed-rate clip {path}: {exc}") from exc
         try:
             import imageio.v3 as iio
 
@@ -164,5 +177,12 @@ class VideoFolderDataset(Dataset):
         return video[idx]
 
     def _resize(self, video: torch.Tensor) -> torch.Tensor:
-        video = video.float()
-        return F.interpolate(video, size=(self.image_size, self.image_size), mode="bilinear", align_corners=False)
+        height = self.image_size
+        width = height if self.image_width is None else self.image_width
+        if self.image_width is not None:
+            source_h, source_w = video.shape[-2:]
+            crop_h = min(source_h, max(1, source_w * height // width))
+            crop_w = min(source_w, max(1, source_h * width // height))
+            top, left = (source_h - crop_h) // 2, (source_w - crop_w) // 2
+            video = video[..., top:top + crop_h, left:left + crop_w]
+        return F.interpolate(video.float(), size=(height, width), mode="bilinear", align_corners=False, antialias=True)

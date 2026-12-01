@@ -1,9 +1,7 @@
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from ..ternary.layers import TernaryConv2d, TernaryGroupNorm, TernarySiLU
-from typing import Tuple
-from dataclasses import dataclass
+from ..ternary.layers import TernaryConv2d, TernaryGroupNorm
 
 def _group_channels(channels: int, max_groups: int = 32) -> int:
     for g in (32, 16, 8, 4, 2, 1):
@@ -11,11 +9,6 @@ def _group_channels(channels: int, max_groups: int = 32) -> int:
             return g
     return 1
 
-
-@dataclass
-class VAEOutput:
-    mean: torch.Tensor; logvar: torch.Tensor
-    sample: torch.Tensor = None
 
 class TernaryResBlock(nn.Module):
     def __init__(self, in_ch, out_ch, num_groups=32):
@@ -40,6 +33,7 @@ class TernaryVAE(nn.Module):
     def __init__(self, in_channels=3, latent_channels=4, base_channels=64, ch_mult=(1,2,4,4)):
         super().__init__()
         self.latent_channels = latent_channels
+        self.scale_factor = 2 ** len(ch_mult)
         self.encoder = nn.ModuleList()
         ch = base_channels
         self.encoder.append(TernaryConv2d(in_channels, ch, 3, padding=1))
@@ -67,11 +61,7 @@ class TernaryVAE(nn.Module):
 
     def encode(self, x):
         for layer in self.encoder:
-            if isinstance(layer, TernaryResBlock) and x.shape[1] != layer.conv1.weight_data.shape[1]:
-                x = x[:, :layer.conv1.weight_data.shape[1]]
             x = layer(x)
-            if hasattr(layer, 'stride') and getattr(layer, 'stride', 1) > 1:
-                pass
         x = F.silu(x)
         mean = self.mean_conv(x)
         logvar = self.logvar_conv(x)
@@ -85,8 +75,6 @@ class TernaryVAE(nn.Module):
     def decode(self, z):
         x = self.decoder_input(z)
         for layer in self.decoder:
-            if isinstance(layer, TernaryResBlock) and x.shape[1] != layer.conv1.weight_data.shape[1]:
-                x = x[:, :layer.conv1.weight_data.shape[1]]
             x = layer(x)
         x = F.silu(x)
         return self.out_conv(x)

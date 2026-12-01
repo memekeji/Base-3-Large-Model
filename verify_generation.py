@@ -1,28 +1,39 @@
 from __future__ import annotations
 
 import argparse
-import asyncio
+import math
 import os
+import time
 from pathlib import Path
 from typing import Any
 
 import cv2
 import numpy as np
+import torch
 
-import serve_video
+from trivita.api.video import encode_mp4
+from trivita.model.checkpoint import load_model
 
 
 ROOT = Path(__file__).resolve().parent
-OUTPUT_DIR = ROOT / "outputs"
+DEFAULT_CHECKPOINT = ROOT / "checkpoints_production" / "video_model_ternary.pt"
 
 
 def build_argparser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="验证生产三值视频模型的加载、生成和 MP4 输出链路")
+    p = argparse.ArgumentParser(description="验证三值视频模型的加载、生成、显存和 MP4 输出链路")
+    p.add_argument("--checkpoint", type=Path, default=DEFAULT_CHECKPOINT)
+    p.add_argument("--float-checkpoint", action="store_true", help="Evaluate a non-QAT training checkpoint before export")
+    p.add_argument("--device", choices=("auto", "cuda", "cpu"), default="auto")
+    p.add_argument("--fp32", action="store_true")
     p.add_argument("--prompt", type=str, default="a cinematic shot of a person walking")
-    p.add_argument("--frames", type=int, default=4)
-    p.add_argument("--width", type=int, default=64)
-    p.add_argument("--height", type=int, default=64)
-    p.add_argument("--steps", type=int, default=2)
+    p.add_argument("--frames", type=int)
+    p.add_argument("--width", type=int)
+    p.add_argument("--height", type=int)
+    p.add_argument("--fps", type=int)
+    p.add_argument("--steps", type=int)
+    p.add_argument("--hd10", action="store_true", help="Use 1280x720, 240 frames, 24 FPS")
+    p.add_argument("--window-frames", type=int)
+    p.add_argument("--overlap-frames", type=int)
     p.add_argument("--seed", type=int, default=11)
     p.add_argument("--guidance", type=float, default=1.0)
     p.add_argument("--guidance-rescale", type=float, default=0.0)
@@ -40,80 +51,109 @@ def inspect_mp4(path: Path) -> dict[str, Any]:
     if not cap.isOpened():
         raise RuntimeError(f"OpenCV 无法打开 MP4：{path}")
 
-    frames = []
-    while True:
-        ok, frame = cap.read()
-        if not ok:
-            break
-        frames.append(frame)
-    cap.release()
+    fps = cap.get(cv2.CAP_PROP_FPS)
+    count = pixels = 0
+    total = squares = difference = 0.0
+    previous = None
+    try:
+        while True:
+            ok, frame = cap.read()
+            if not ok:
+                break
+            height, width = frame.shape[:2]
+            count += 1
+            pixels += frame.size
+            total += frame.sum(dtype=np.float64)
+            flat = frame.astype(np.float32)
+            squares += np.square(flat).sum(dtype=np.float64)
+            if previous is not None:
+                difference += np.abs(flat - previous).sum(dtype=np.float64)
+            previous = flat
+    finally:
+        cap.release()
 
-    if not frames:
+    if not count:
         raise RuntimeError("MP4 无可读取帧")
-
-    arr = np.stack(frames).astype(np.float32)
-    pixel_std = float(arr.std())
-    brightness = float(arr.mean())
-    temporal_diff = 0.0
-    if len(frames) > 1:
-        temporal_diff = float(np.abs(np.diff(arr, axis=0)).mean())
-
-    if not np.isfinite(arr).all():
-        raise RuntimeError("MP4 帧存在非有限数值")
+    if not math.isfinite(fps) or fps <= 0:
+        raise RuntimeError("MP4 无有效帧率")
+    brightness = total / pixels
+    pixel_std = math.sqrt(max(0.0, squares / pixels - brightness**2))
+    temporal_diff = difference / (previous.size * (count - 1)) if count > 1 else 0.0
     if pixel_std < 0.5:
         raise RuntimeError(f"画面几乎无变化，疑似全黑/全白输出，std={pixel_std:.4f}")
 
     return {
         "path": str(path),
         "size": path.stat().st_size,
-        "frames": len(frames),
-        "width": int(arr.shape[2]),
-        "height": int(arr.shape[1]),
+        "frames": count,
+        "width": width,
+        "height": height,
+        "fps": fps,
+        "duration": count / fps,
         "pixel_std": round(pixel_std, 4),
         "brightness": round(brightness, 4),
         "temporal_diff": round(temporal_diff, 4),
     }
 
 
-async def run_generation(args: argparse.Namespace) -> dict[str, Any]:
-    serve_video.load_model()
-    result = await serve_video.generate(
-        frames=args.frames,
-        w=args.width,
-        h=args.height,
-        steps=args.steps,
-        seed=args.seed,
-        prompt=args.prompt,
-        guidance=args.guidance,
-        guidance_rescale=args.guidance_rescale,
-        dynamic_threshold=0.0,
+def run_generation(args: argparse.Namespace) -> dict[str, Any]:
+    model, encoder = load_model(args.checkpoint, args.device, fp16=not args.fp32, float_weights=args.float_checkpoint)
+    device = model.device
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats(device)
+    start = time.perf_counter()
+    with torch.inference_mode():
+        prompt_embeds = encoder.encode([args.prompt])
+    latents = model.generate_latents(
+        prompt_embeds, height=args.height, width=args.width, num_frames=args.frames,
+        num_inference_steps=args.steps, guidance_scale=args.guidance, guidance_rescale=args.guidance_rescale,
+        generator=torch.Generator(device=device).manual_seed(args.seed),
+        window_frames=args.window_frames, overlap_frames=args.overlap_frames,
     )
-    if "error" in result:
-        raise RuntimeError(str(result["error"]))
-    filename = result.get("filename")
-    if not filename:
-        raise RuntimeError("生成接口没有返回 filename")
-    mp4_path = OUTPUT_DIR / os.path.basename(str(filename))
-    metrics = inspect_mp4(mp4_path)
-    return {"generation": result, "metrics": metrics}
+    mp4_path = encode_mp4(model.decode_frames(latents, args.height, args.width), args.fps)
+    elapsed = time.perf_counter() - start
+    try:
+        metrics = inspect_mp4(mp4_path)
+        if (metrics["frames"], metrics["width"], metrics["height"]) != (args.frames, args.width, args.height):
+            raise RuntimeError("Encoded video does not match the requested frame count and dimensions")
+        if not math.isclose(metrics["fps"], args.fps, abs_tol=0.01):
+            raise RuntimeError("Encoded video does not match the requested frame rate")
+        if device.type == "cuda":
+            metrics["peak_allocated_mib"] = torch.cuda.max_memory_allocated(device) / 2**20
+            metrics["peak_reserved_mib"] = torch.cuda.max_memory_reserved(device) / 2**20
+    finally:
+        if not args.keep_output:
+            mp4_path.unlink(missing_ok=True)
+    return {"elapsed": elapsed, "metrics": metrics}
 
 
 def main() -> None:
-    args = build_argparser().parse_args()
-    report = asyncio.run(run_generation(args))
+    parser = build_argparser()
+    args = parser.parse_args()
+    for key, standard, hd10 in zip(("width", "height", "frames", "fps"), (64, 64, 4, 8), (1280, 720, 240, 24)):
+        value = getattr(args, key)
+        if args.hd10 and value not in (None, hd10):
+            parser.error(f"--hd10 requires --{key} {hd10}")
+        setattr(args, key, (hd10 if args.hd10 else standard) if value is None else value)
+    args.steps = (25 if args.hd10 else 2) if args.steps is None else args.steps
+    if min(args.width, args.height, args.frames, args.fps, args.steps) <= 0 or args.width % 2 or args.height % 2:
+        parser.error("Dimensions must be positive and even; frames, FPS, and steps must be positive")
+    report = run_generation(args)
     metrics = report["metrics"]
-    print("生产模型自动验收通过")
+    print("生成与 MP4 冒烟测试通过（不代表画质验收）")
     print(f"MP4: {metrics['path']}")
     print(f"大小: {metrics['size']} bytes")
     print(f"帧数: {metrics['frames']}")
     print(f"分辨率: {metrics['width']}x{metrics['height']}")
+    print(f"帧率 / 时长: {metrics['fps']:g} FPS / {metrics['duration']:.3f} s")
     print(f"像素标准差: {metrics['pixel_std']}")
     print(f"平均亮度: {metrics['brightness']}")
     print(f"时间变化: {metrics['temporal_diff']}")
 
-    if not args.keep_output:
-        Path(metrics["path"]).unlink(missing_ok=True)
-        print("测试 MP4 已清理")
+    if "peak_allocated_mib" in metrics:
+        print(f"CUDA peak allocated / reserved: {metrics['peak_allocated_mib']:.2f} / {metrics['peak_reserved_mib']:.2f} MiB")
+    print(f"生成与编码耗时: {report['elapsed']:.1f} s")
 
 
 if __name__ == "__main__":

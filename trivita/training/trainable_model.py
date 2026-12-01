@@ -33,7 +33,7 @@ class TimestepEmbedding(nn.Module):
         return emb
 
     def forward(self, t: torch.Tensor) -> torch.Tensor:
-        emb = self.timestep_embedding(t, self.frequency_embedding_size)
+        emb = self.timestep_embedding(t, self.frequency_embedding_size).to(self.linear_1.weight.dtype)
         return self.linear_2(self.act(self.linear_1(emb)))
 
 
@@ -156,7 +156,7 @@ class DownBlock(nn.Module):
 
 
 class UpBlock(nn.Module):
-    def __init__(self, in_channels: int, out_channels: int, num_spatial_blocks: int = 2, use_attention: bool = True, upsample: bool = True, cross_attention_dim: Optional[int] = None, temb_dim: Optional[int] = None, dropout: float = 0.0):
+    def __init__(self, in_channels: int, out_channels: int, skip_channels: int, num_spatial_blocks: int = 2, use_attention: bool = True, upsample: bool = True, cross_attention_dim: Optional[int] = None, temb_dim: Optional[int] = None, dropout: float = 0.0):
         super().__init__()
         self.out_channels = out_channels
         if upsample:
@@ -165,7 +165,7 @@ class UpBlock(nn.Module):
         else:
             self.up = None
             self.proj = nn.Conv2d(in_channels, out_channels, 1) if in_channels != out_channels else nn.Identity()
-        self.skip_proj = nn.LazyConv2d(out_channels, 1)
+        self.skip_proj = nn.Conv2d(skip_channels, out_channels, 1) if skip_channels != out_channels else nn.Identity()
         self.spatial = nn.ModuleList([SpatialBlock(out_channels, use_attention, cross_attention_dim=cross_attention_dim, temb_dim=temb_dim, dropout=dropout) for _ in range(num_spatial_blocks)])
         self.temporal = nn.ModuleList([TemporalBlock(out_channels) for _ in range(num_spatial_blocks)])
 
@@ -179,9 +179,7 @@ class UpBlock(nn.Module):
         x = xf.reshape(b, t, xf.shape[1], xf.shape[2], xf.shape[3])
         if skip is not None:
             sf = skip.reshape(-1, skip.shape[2], skip.shape[3], skip.shape[4])
-            sf = F.interpolate(sf, size=(x.shape[3], x.shape[4]), mode="bilinear", align_corners=False)
-            if sf.shape[1] != self.out_channels:
-                sf = self.skip_proj(sf)
+            sf = F.interpolate(self.skip_proj(sf), size=(x.shape[3], x.shape[4]), mode="bilinear", align_corners=False)
             x = x + sf.reshape(skip.shape[0], skip.shape[1], self.out_channels, x.shape[3], x.shape[4])
         for sp, tmp in zip(self.spatial, self.temporal):
             x = tmp(sp(x, encoder_hidden_states=encoder_hidden_states, temb=temb))
@@ -198,7 +196,9 @@ class TrainableUNet(nn.Module):
         self.conv_in = nn.Conv2d(in_channels, model_channels, 3, padding=1)
         ch = model_channels
         self.down_blocks = nn.ModuleList()
+        skip_channels = []
         for level, mult in enumerate(channel_mult):
+            skip_channels.append(ch)
             out_ch = model_channels * mult
             use_attn = level in attention_levels
             cross_dim = cross_attention_dim if use_attn else None
@@ -207,12 +207,12 @@ class TrainableUNet(nn.Module):
         self.mid_block = SpatialBlock(ch, True, cross_attention_dim=cross_attention_dim, temb_dim=model_channels, dropout=dropout)
         self.mid_temporal = TemporalBlock(ch)
         self.up_blocks = nn.ModuleList()
-        for level, mult in enumerate(reversed(channel_mult)):
+        for level, (mult, skip_ch) in enumerate(zip(reversed(channel_mult), reversed(skip_channels))):
             out_ch = model_channels * mult
             source_level = len(channel_mult) - 1 - level
             use_attn = source_level in attention_levels
             cross_dim = cross_attention_dim if use_attn else None
-            self.up_blocks.append(UpBlock(ch, out_ch, num_res_blocks, use_attn, upsample=level != len(channel_mult) - 1, cross_attention_dim=cross_dim, temb_dim=model_channels, dropout=dropout))
+            self.up_blocks.append(UpBlock(ch, out_ch, skip_ch, num_res_blocks, use_attn, upsample=level != len(channel_mult) - 1, cross_attention_dim=cross_dim, temb_dim=model_channels, dropout=dropout))
             ch = out_ch
         self.norm_out = nn.GroupNorm(_group_channels(ch), ch)
         self.conv_out = nn.Conv2d(ch, out_channels, 3, padding=1)
@@ -271,6 +271,7 @@ class TrainableVAE(nn.Module):
     def __init__(self, in_channels: int = 3, latent_channels: int = 4, base_channels: int = 64, ch_mult: Tuple[int, ...] = (1, 2, 4, 4)):
         super().__init__()
         self.latent_channels = latent_channels
+        self.scale_factor = 2 ** len(ch_mult)
         self.encoder = nn.ModuleList()
         ch = base_channels
         self.encoder.append(nn.Conv2d(in_channels, ch, 3, padding=1))

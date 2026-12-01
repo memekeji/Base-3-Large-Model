@@ -1,19 +1,9 @@
-"""
-三进制视频扩散管线
-整合 VAE + UNet + Scheduler 完成端到端视频生成。
-这是视频生成大模型的核心推理管线。
-
-12GB 显存优化:
-    - 潜在空间分辨率 40x64 → 原始 320x512
-    - 三进制权重: ~2GB (vs float32 ~8GB)
-    - VAE 逐帧处理
-"""
+"""Latent video diffusion with ternary inference weights."""
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-import numpy as np
-from typing import Optional, List, Tuple, Dict, Union
+from typing import Optional, Tuple
 from dataclasses import dataclass
 from tqdm import tqdm
 
@@ -26,7 +16,6 @@ from .scheduler import DDIMScheduler
 class VideoGenerationOutput:
     frames: torch.Tensor
     latents: Optional[torch.Tensor] = None
-    nsfw_content_detected: bool = False
 
 
 class TernaryVideoDiffusion(nn.Module):
@@ -60,12 +49,18 @@ class TernaryVideoDiffusion(nn.Module):
             num_train_timesteps=1000, beta_start=0.00085, beta_end=0.012,
             prediction_type="epsilon",
         )
-        self.vae_scale_factor = 8
+        self.vae_scale_factor = self.vae.scale_factor
         self.vae_scaling_factor = 0.18215
 
     @property
     def device(self) -> torch.device:
         return next(self.unet.parameters()).device
+
+    def _padded_size(self, height, width):
+        if min(height, width) < 1:
+            raise ValueError("Video dimensions must be positive")
+        stride = self.vae_scale_factor * 2 ** (len(self.unet.down_blocks) - 1)
+        return tuple((size + stride - 1) // stride * stride for size in (height, width))
 
     def _get_latent_shape(self, bs: int, nf: int, h: int, w: int) -> Tuple[int, ...]:
         return (bs, nf, self.latent_channels, h // self.vae_scale_factor, w // self.vae_scale_factor)
@@ -75,6 +70,8 @@ class TernaryVideoDiffusion(nn.Module):
         if latents is None:
             latents = torch.randn(shape, generator=generator, device=self.device, dtype=dtype)
         else:
+            if latents.shape != shape:
+                raise ValueError(f"Expected latents of shape {shape}, got {tuple(latents.shape)}")
             latents = latents.to(device=self.device, dtype=dtype)
         return latents
 
@@ -83,13 +80,13 @@ class TernaryVideoDiffusion(nn.Module):
         if guidance_rescale <= 0:
             return noise_cfg
         dims = tuple(range(1, noise_cfg.ndim))
-        text_std = noise_text.std(dim=dims, keepdim=True)
-        cfg_std = noise_cfg.std(dim=dims, keepdim=True).clamp(min=1e-6)
+        text_std = noise_text.float().std(dim=dims, correction=0, keepdim=True)
+        cfg_std = noise_cfg.float().std(dim=dims, correction=0, keepdim=True).clamp(min=1e-6)
         rescaled = noise_cfg * (text_std / cfg_std)
         return guidance_rescale * rescaled + (1 - guidance_rescale) * noise_cfg
 
-    @torch.no_grad()
-    def generate(
+    @torch.inference_mode()
+    def generate_latents(
         self,
         prompt_embeds: torch.Tensor,
         negative_prompt_embeds: Optional[torch.Tensor] = None,
@@ -99,151 +96,119 @@ class TernaryVideoDiffusion(nn.Module):
         generator: Optional[torch.Generator] = None,
         latents: Optional[torch.Tensor] = None,
         eta: float = 0.0, progress_bar: bool = True,
-    ) -> VideoGenerationOutput:
-        height = (height // 64) * 64
-        width = (width // 64) * 64
+        start_step: int = 0,
+        window_frames: Optional[int] = None, overlap_frames: Optional[int] = None,
+    ) -> torch.Tensor:
+        padded_h, padded_w = self._padded_size(height, width)
+        if num_frames < 1 or not 0 <= start_step < num_inference_steps:
+            raise ValueError("Invalid frame count or diffusion start step")
+        window = self.num_frames if window_frames is None else window_frames
+        overlap = window // 4 if overlap_frames is None else overlap_frames
+        if window < 1 or not 0 <= overlap < window:
+            raise ValueError("Require window_frames >= 1 and 0 <= overlap_frames < window_frames")
         batch_size = prompt_embeds.shape[0]
-        if negative_prompt_embeds is None:
-            negative_prompt_embeds = torch.zeros_like(prompt_embeds)
+        dtype = next(self.unet.parameters()).dtype
+        prompt_embeds = prompt_embeds.to(device=self.device, dtype=dtype)
         do_cfg = guidance_scale > 1.0
+        if do_cfg:
+            negative_prompt_embeds = (torch.zeros_like(prompt_embeds) if negative_prompt_embeds is None
+                                      else negative_prompt_embeds.to(prompt_embeds))
 
         self.scheduler.set_timesteps(num_inference_steps)
-        timesteps = self.scheduler.timesteps.to(self.device)
+        timesteps = self.scheduler.timesteps[start_step:]
 
         latents = self._prepare_latents(
-            batch_size, num_frames, height, width,
-            prompt_embeds.dtype, generator, latents,
+            batch_size, num_frames, padded_h, padded_w,
+            torch.float32, generator, latents,
         )
+        windows = []
+        if num_frames > window:
+            weight_sum = latents.new_zeros(num_frames)
+            for start in range(0, num_frames - overlap, window - overlap):
+                stop = min(start + window, num_frames)
+                span = slice(start, stop)
+                positions = torch.arange(1, stop - start + 1, device=self.device)
+                weights = torch.minimum(positions, positions.flip(0)).clamp_max(overlap + 1)
+                weight_sum[span] += weights
+                windows.append((span, weights.view(1, -1, 1, 1, 1)))
 
-        extra_step_kwargs = {}
-        pbar = tqdm(timesteps, desc="Generating video") if progress_bar else timesteps
+        steps = zip(timesteps.tolist(), timesteps.to(self.device))
+        if progress_bar:
+            steps = tqdm(steps, total=len(timesteps), desc="Generating video")
 
-        for i, t in enumerate(pbar):
-            latent_model_input = torch.cat([latents] * 2, dim=0) if do_cfg else latents
-            t_batch = t.expand(latent_model_input.shape[0])
-            context = torch.cat([negative_prompt_embeds, prompt_embeds], dim=0) if do_cfg else prompt_embeds
+        for step, t in steps:
+            t_batch = t.expand(batch_size)
 
-            noise_pred = self.unet(
-                latent_model_input, t_batch, encoder_hidden_states=context,
-                return_dict=True,
-            )["sample"]
+            def predict(context):
+                if not windows:
+                    return self.unet(latents.to(dtype), t_batch, context, return_dict=False)
+                # ponytail: context is window-local; global story consistency needs a trained long-context model.
+                prediction = torch.zeros_like(latents)
+                for span, weights in windows:
+                    local = self.unet(latents[:, span].to(dtype), t_batch, context, return_dict=False)
+                    prediction[:, span].addcmul_(local, weights)
+                return prediction.div_(weight_sum.view(1, -1, 1, 1, 1))
+
+            noise_pred = predict(prompt_embeds)
 
             if do_cfg:
-                noise_pred_uncond, noise_pred_text = noise_pred.chunk(2)
-                noise_pred = noise_pred_uncond + guidance_scale * (noise_pred_text - noise_pred_uncond)
-                noise_pred = self._rescale_cfg(noise_pred, noise_pred_text, guidance_rescale)
+                # ponytail: sequential CFG bounds activation memory; batch the two passes when throughput matters.
+                uncond = predict(negative_prompt_embeds).float()
+                cond = noise_pred.float()
+                noise_pred = self._rescale_cfg(uncond + guidance_scale * (cond - uncond), cond, guidance_rescale)
 
             scheduler_output = self.scheduler.step(
-                noise_pred, t.item(), latents, eta=eta,
+                noise_pred, step, latents, eta=eta, generator=generator,
                 dynamic_threshold_percentile=dynamic_threshold_percentile,
-                **extra_step_kwargs,
             )
             latents = scheduler_output.prev_sample
 
-        video_frames = self.vae.decode_video(latents / self.vae_scaling_factor)
-        video_frames = (video_frames / 2 + 0.5).clamp(0, 1)
+        return latents
 
-        return VideoGenerationOutput(frames=video_frames, latents=latents)
+    @torch.inference_mode()
+    def decode_frames(self, latents, height, width):
+        vae_dtype = next(self.vae.parameters()).dtype
+        for latent in latents.unbind(1):
+            frame = self.vae.decode((latent / self.vae_scaling_factor).to(vae_dtype))
+            frame = frame[..., :height, :width].to(device="cpu", dtype=torch.float32)
+            if not torch.isfinite(frame).all():
+                raise RuntimeError("VAE returned a non-finite frame")
+            yield frame.mul_(0.5).add_(0.5).clamp_(0, 1)
 
-    @torch.no_grad()
+    @torch.inference_mode()
+    def generate(self, prompt_embeds, negative_prompt_embeds=None, height=320, width=512, *args, **kwargs):
+        latents = self.generate_latents(prompt_embeds, negative_prompt_embeds, height, width, *args, **kwargs)
+        frames = torch.empty(latents.shape[0], latents.shape[1], 3, height, width, device="cpu")
+        for index, frame in enumerate(self.decode_frames(latents, height, width)):
+            frames[:, index].copy_(frame)
+        return VideoGenerationOutput(frames=frames, latents=latents)
+
+    @torch.inference_mode()
     def generate_image_to_video(
         self, image: torch.Tensor, prompt_embeds: torch.Tensor,
         negative_prompt_embeds: Optional[torch.Tensor] = None,
         num_frames: int = 16, num_inference_steps: int = 25,
         guidance_scale: float = 7.5, motion_bucket_id: int = 127,
-        fps_id: int = 6, generator: Optional[torch.Generator] = None,
+        generator: Optional[torch.Generator] = None,
         progress_bar: bool = True,
     ) -> VideoGenerationOutput:
-        B, C, H, W = image.shape
-        height = (H // 64) * 64
-        width = (W // 64) * 64
-        if H != height or W != width:
-            image = F.interpolate(image, size=(height, width), mode="bilinear")
-
-        mean, logvar = self.vae.encode(image)
-        image_latent = self.vae.sample(mean, logvar)
-        image_latent = image_latent.unsqueeze(1).expand(-1, num_frames, -1, -1, -1)
-
-        motion_scale = motion_bucket_id / 127.0
+        height, width = image.shape[-2:]
+        padded_h, padded_w = self._padded_size(height, width)
+        image = image.to(device=self.device, dtype=next(self.vae.parameters()).dtype)
+        image = F.pad(image, (0, padded_w - width, 0, padded_h - height), mode="replicate")
+        mean, _ = self.vae.encode(image)
+        image_latent = mean.float().unsqueeze(1).expand(-1, num_frames, -1, -1, -1) * self.vae_scaling_factor
+        self.scheduler.set_timesteps(num_inference_steps)
+        strength = min(255, max(1, motion_bucket_id)) / 255
+        start_step = num_inference_steps - max(1, round(num_inference_steps * strength))
+        t = self.scheduler.timesteps[start_step]
+        alpha = self.scheduler.alphas_cumprod[t].to(self.device)
         noise = torch.randn(image_latent.shape, generator=generator, device=self.device)
-        latents = image_latent + noise * (1.0 - motion_scale * 0.3)
+        latents = alpha.sqrt() * image_latent + (1 - alpha).sqrt() * noise
 
         return self.generate(
             prompt_embeds=prompt_embeds, negative_prompt_embeds=negative_prompt_embeds,
             height=height, width=width, num_frames=num_frames,
             num_inference_steps=num_inference_steps, guidance_scale=guidance_scale,
-            generator=generator, latents=latents, progress_bar=progress_bar,
+            generator=generator, latents=latents, progress_bar=progress_bar, start_step=start_step,
         )
-
-    @torch.no_grad()
-    def generate_long_video(
-        self, prompt_embeds: torch.Tensor, total_frames: int = 64,
-        height: int = 320, width: int = 512, num_inference_steps: int = 25,
-        guidance_scale: float = 7.5, overlap_frames: int = 4,
-        generator: Optional[torch.Generator] = None, progress_bar: bool = True,
-    ) -> VideoGenerationOutput:
-        all_frames = []
-        chunk_size = self.num_frames
-        n_chunks = (total_frames - overlap_frames) // (chunk_size - overlap_frames) + 1
-
-        prev_latents = None
-        for chunk_idx in tqdm(range(n_chunks), desc="Long video chunks", disable=not progress_bar):
-            chunk_frames = min(chunk_size, total_frames - chunk_idx * (chunk_size - overlap_frames))
-
-            seg_generator = None
-            if generator is not None:
-                seg_generator = torch.Generator(device=generator.device)
-                seg_generator.manual_seed(generator.seed() + chunk_idx)
-
-            seg_latents = None
-            if prev_latents is not None and chunk_idx > 0:
-                seg_latents = torch.randn(
-                    (1, chunk_frames, self.latent_channels,
-                     height // self.vae_scale_factor, width // self.vae_scale_factor),
-                    generator=seg_generator, device=self.device,
-                )
-                seg_latents[:, :overlap_frames] = prev_latents[:, -overlap_frames:]
-
-            output = self.generate(
-                prompt_embeds=prompt_embeds, height=height, width=width,
-                num_frames=chunk_frames, num_inference_steps=num_inference_steps,
-                guidance_scale=guidance_scale, generator=seg_generator,
-                latents=seg_latents, progress_bar=False,
-            )
-            frames = output.frames
-            prev_latents = output.latents
-
-            if chunk_idx == 0:
-                all_frames.append(frames)
-            else:
-                blend_start = overlap_frames // 2
-                prev_item = all_frames[-1]
-                overlap_end = min(overlap_frames, prev_item.shape[1])
-                blend_region = overlap_end - blend_start
-                for t in range(blend_region):
-                    alpha = t / max(blend_region - 1, 1)
-                    pi = prev_item.shape[1] - blend_region + t
-                    ni = t + blend_start
-                    if pi < prev_item.shape[1] and ni < frames.shape[1]:
-                        prev_item[:, pi] = (1 - alpha) * prev_item[:, pi] + alpha * frames[:, ni]
-                new_start = overlap_frames
-                if new_start < frames.shape[1]:
-                    all_frames.append(frames[:, new_start:])
-
-        video = torch.cat(all_frames, dim=1)
-        return VideoGenerationOutput(frames=video[:, :total_frames])
-
-    def to(self, device: torch.device):
-        self.vae = self.vae.to(device)
-        self.unet = self.unet.to(device)
-        return self
-
-    def half(self):
-        self.vae = self.vae.half()
-        self.unet = self.unet.half()
-        return self
-
-    def float(self):
-        self.vae = self.vae.float()
-        self.unet = self.unet.float()
-        return self

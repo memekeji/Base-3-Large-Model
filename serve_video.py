@@ -1,38 +1,53 @@
 import torch
 import time
-import warnings
-import numpy as np
 import os
 import base64
-
-warnings.filterwarnings("ignore")
+import argparse
+import json
+import logging
+import subprocess
+from unicodedata import name as unicode_name
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Lock
 
 from fastapi import FastAPI, Query, HTTPException
 from fastapi.responses import HTMLResponse, FileResponse
+from pydantic import BaseModel, Field
 import uvicorn
+
+from trivita.api.video import OUTPUT_DIR, encode_mp4
+from trivita.api.audio import AMBIENCE, dialogue_speed, mux_audio, scene_sound, synthesize_dialogue
+from trivita.model.checkpoint import load_model as load_checkpoint
 
 app = FastAPI(title="视频生成演示")
 model = None
 text_encoder = None
 device_str = "cpu"
-OUTPUT_DIR = os.path.join(os.path.dirname(__file__), "outputs")
+ROOT = Path(__file__).resolve().parent
+STUDENT_RUNTIME = ROOT / "checkpoints_reference_ltx" / "runtime" / "Scripts" / "python.exe"
+ltx_workbench_enabled = False
+gpu_lock = Lock()
 
 HTML = r"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>GPU 视频生成演示</title>
+<title>视频生成工作台</title>
+<link rel="icon" href="data:,">
 <style>
 *{margin:0;padding:0;box-sizing:border-box}
 body{font-family:'Segoe UI',system-ui,sans-serif;background:linear-gradient(135deg,#e8f0fe,#f0f4ff);min-height:100vh;display:flex;flex-direction:column;align-items:center;padding:20px}
 .header{text-align:center;margin-bottom:24px}
-.header h1{font-size:28px;color:#1a237e;font-weight:700;letter-spacing:-0.5px}
-.header p{color:#5c6bc0;font-size:14px;margin-top:6px}
+.header h1{font-size:28px;color:#1a237e;font-weight:700}
 .controls{background:#fff;border-radius:16px;padding:20px 28px;box-shadow:0 2px 16px rgba(26,35,126,0.08);display:flex;gap:16px;align-items:center;flex-wrap:wrap;justify-content:center;margin-bottom:20px}
 .controls label{font-size:13px;color:#555;font-weight:600}
-.controls select,.controls input[type=range]{padding:6px 10px;border:1.5px solid #c5cae9;border-radius:8px;font-size:13px;color:#333;background:#fafbff;outline:none}
-.controls select:focus,.controls input:focus{border-color:#5c6bc0}
+.controls input[type=range],.controls input[type=text],.controls textarea{padding:6px 10px;border:1.5px solid #c5cae9;border-radius:8px;font:inherit;color:#333;background:#fafbff;max-width:100%}
+.controls textarea{display:block;width:260px;resize:vertical}
+.controls :focus-visible{outline:2px solid #3949ab;outline-offset:2px}
+.controls label{max-width:100%}
+.mode-note{color:#3c4d88;font-size:14px;text-align:center;max-width:65ch;margin-bottom:16px}
 .btn{background:linear-gradient(135deg,#3949ab,#5c6bc0);color:#fff;border:none;padding:10px 28px;border-radius:10px;font-size:15px;font-weight:600;cursor:pointer;transition:all 0.2s;box-shadow:0 4px 12px rgba(57,73,171,0.25)}
 .btn:hover{transform:translateY(-1px);box-shadow:0 6px 18px rgba(57,73,171,0.35)}
 .btn:active{transform:translateY(0)}
@@ -40,35 +55,37 @@ body{font-family:'Segoe UI',system-ui,sans-serif;background:linear-gradient(135d
 .status{margin:8px 0;font-size:13px;color:#666;min-height:20px}
 .status.ok{color:#2e7d32}
 .status.err{color:#c62828}
-.viewer{background:#fff;border-radius:16px;padding:16px;box-shadow:0 2px 16px rgba(26,35,126,0.08);text-align:center}
-.viewer canvas{max-width:100%;border-radius:8px;display:block}
-.info-bar{display:flex;gap:20px;justify-content:center;margin-top:12px;font-size:12px;color:#888}
+.viewer{width:min(100%,800px);background:#fff;border-radius:16px;padding:16px;box-shadow:0 2px 16px rgba(26,35,126,0.08);text-align:center}
+.viewer canvas,.viewer video{width:100%;border-radius:8px}
+.info-bar{display:flex;gap:8px;flex-wrap:wrap;justify-content:center;margin-top:12px;font-size:12px;color:#45537a}
 .info-bar span{background:#f0f2ff;padding:4px 12px;border-radius:6px}
+.result-prompt{margin-top:12px;color:#45537a;font-size:14px;text-align:left;overflow-wrap:anywhere}
 </style>
 </head>
 <body>
 <div class="header">
-  <h1>视频生成大模型演示</h1>
-  <p>三进制权重大模型 | 纯 GPU 生成 | 12GB VRAM 适配</p>
+  <h1>视频生成工作台</h1>
 </div>
 <div class="controls">
-  <label>帧数 <select id="frames"><option value="8">8</option><option value="16" selected>16</option><option value="24">24</option></select></label>
-  <label>推理步数 <select id="steps"><option value="20">20</option><option value="50" selected>50</option><option value="80">80（佳）</option></select></label>
-  <label>提示词 <input id="prompt" value="a cinematic shot of a person walking" style="width:260px"></label>
-  <label>CFG <input type="range" id="guidance" min="1" max="12" step="0.5" value="7"><span id="guidance_val">7</span></label>
-  <label>CFG 稳定 <input type="range" id="guidance_rescale" min="0" max="1" step="0.05" value="0.7"><span id="guidance_rescale_val">0.7</span></label>
+  <label>英文提示词 <input type="text" id="prompt" maxlength="1000" style="width:260px"></label>
+  <label>对白（可选，中英文）<textarea id="dialogue" rows="2" maxlength="160"></textarea></label>
+  <label><input type="checkbox" id="ambience" checked> 自动环境音</label>
   <label>种子 <input type="range" id="seed" min="0" max="9999" value="42" style="width:100px"><span id="seed_val">42</span></label>
-  <button class="btn" id="gen_btn" onclick="generate()">生成视频</button>
+  <button class="btn" id="gen_btn" onclick="generate()" disabled>生成视频</button>
 </div>
-<div class="status" id="status"></div>
+<p id="mode_note" class="mode-note">720P · 24 FPS · 10 秒 · LTX 浮点画质基线 · Kokoro 中英配音</p>
+<div class="status" id="status" role="status"></div>
 <div class="viewer">
   <canvas id="canvas" width="640" height="384"></canvas>
   <div class="info-bar">
     <span id="info_frames">帧: -</span>
     <span id="info_time">耗时: -</span>
-    <span id="info_fps">FPS: 8</span>
+    <span id="info_fps">FPS: -</span>
     <span id="info_device">设备: -</span>
+    <span id="info_model">生成模型: -</span>
+    <span id="info_audio">音轨: -</span>
   </div>
+  <p id="result_prompt" class="result-prompt" hidden></p>
 </div>
 
 <script>
@@ -79,13 +96,6 @@ const ctx=canvas.getContext('2d');
 document.getElementById('seed').addEventListener('input',function(){
   document.getElementById('seed_val').textContent=this.value;
 });
-document.getElementById('guidance').addEventListener('input',function(){
-  document.getElementById('guidance_val').textContent=this.value;
-});
-document.getElementById('guidance_rescale').addEventListener('input',function(){
-  document.getElementById('guidance_rescale_val').textContent=this.value;
-});
-
 function setStatus(msg,cls){
   const el=document.getElementById('status');
   el.textContent=msg;el.className='status '+(cls||'');
@@ -119,22 +129,21 @@ function playCanvasFrames(frameData,width,height){
 
 async function generate(){
   const gen_btn=document.getElementById('gen_btn');
+  const rawPrompt=document.getElementById('prompt').value.trim();
+  if(!rawPrompt){setStatus('请输入提示词。','err');document.getElementById('prompt').focus();return;}
   gen_btn.disabled=true;
   if(timer){clearInterval(timer);timer=null;}
-  setStatus('GPU 生成中，请耐心等待...','');
+  setStatus('正在生成 720P 视频，首次生成约需 1–2 分钟。','');
   
-  const nf=parseInt(document.getElementById('frames').value);
-  const steps=parseInt(document.getElementById('steps').value);
   const seed=parseInt(document.getElementById('seed').value);
-  const prompt=encodeURIComponent(document.getElementById('prompt').value);
-  const guidance=parseFloat(document.getElementById('guidance').value);
-  const guidanceRescale=parseFloat(document.getElementById('guidance_rescale').value);
   
   try{
     const start=performance.now();
-    const resp=await fetch('/generate?frames='+nf+'&w=640&h=384&steps='+steps+'&seed='+seed+'&guidance='+guidance+'&guidance_rescale='+guidanceRescale+'&prompt='+prompt);
+    const dialogue=document.getElementById('dialogue').value;
+    const ambience=document.getElementById('ambience').checked;
+    const resp=await fetch('/generate/student',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({prompt:rawPrompt,seed,dialogue,ambience})});
     const data=await resp.json();
-    if(data.error){setStatus(data.error,'err');gen_btn.disabled=false;return;}
+    if(!resp.ok||data.error){throw new Error(data.error||(typeof data.detail==='string'?data.detail:'请检查生成参数后重试。'));}
     
     const elapsed=((performance.now()-start)/1000).toFixed(1);
     if(data.video_url){
@@ -145,10 +154,7 @@ async function generate(){
         video=document.createElement('video');
         video.id='generated_video';
         video.controls=true;
-        video.autoplay=true;
         video.loop=true;
-        video.style.maxWidth='100%';
-        video.style.borderRadius='8px';
         canvas.parentNode.insertBefore(video,canvas.nextSibling);
       }
       const videoUrl=data.video_url+'?t='+Date.now();
@@ -164,9 +170,6 @@ async function generate(){
         }else{
           setStatus('浏览器无法直接播放该 MP4，请使用下方链接下载或新窗口打开。','err');
         }
-      };
-      video.oncanplay=function(){
-        video.play().catch(function(){setStatus('生成完成，但浏览器阻止自动播放，请点击视频播放按钮。','ok');});
       };
       video.load();
       let link=document.getElementById('download_link');
@@ -192,10 +195,19 @@ async function generate(){
       }
       openLink.href=videoUrl;
       openLink.textContent='新窗口打开 MP4';
-      document.getElementById('info_frames').textContent='帧: '+(data.count||nf);
+      document.getElementById('info_frames').textContent='帧: '+data.count;
+      document.getElementById('info_fps').textContent='FPS: '+(data.fps||8);
       document.getElementById('info_time').textContent='耗时: '+elapsed+'s';
       document.getElementById('info_device').textContent='设备: '+(data.device||'?');
-      setStatus('生成完成！耗时 '+elapsed+'s，文件: '+(data.filename||data.video_url),'ok');
+      document.getElementById('info_model').textContent='生成模型: LTX 浮点画质基线';
+      const audio=data.audio||{};
+      const scene={water:'流水',forest:'林间风与鸟鸣',traffic:'街道环境',train:'列车',rain:'雨声'}[audio.scene];
+      const tracks=[scene,audio.dialogue?'Kokoro 合成对白':null].filter(Boolean);
+      document.getElementById('info_audio').textContent='音轨: '+(tracks.join(' + ')||(ambience?'未匹配环境音':'无'));
+      const submitted=document.getElementById('result_prompt');
+      submitted.textContent='本次提示词：'+data.prompt;
+      submitted.hidden=false;
+      setStatus('生成完成！耗时 '+elapsed+'s，种子 '+data.seed+'，文件: '+(data.filename||data.video_url),'ok');
       return;
     }
     canvas.style.display='block';
@@ -237,14 +249,17 @@ async function generate(){
     
   }catch(e){
     setStatus('错误: '+e.message,'err');
+  }finally{
+    gen_btn.disabled=false;
   }
-  gen_btn.disabled=false;
 }
 
 fetch('/info').then(r=>r.json()).then(function(d){
   document.getElementById('info_device').textContent='设备: '+d.device;
-  setStatus('就绪 - '+(d.has_cuda?'GPU 已就绪':'CPU 模式'),d.has_cuda?'ok':'');
-});
+  const ready=d.ltx_available&&d.has_cuda;
+  document.getElementById('gen_btn').disabled=!ready;
+  setStatus(ready?'就绪 - GPU 已就绪':'此服务未启用 LTX 工作台。',ready?'ok':'err');
+}).catch(()=>setStatus('无法连接工作台，请重启服务后刷新。','err'));
 </script>
 </body>
 </html>"""
@@ -257,11 +272,78 @@ async def index():
 
 @app.get("/info")
 async def info():
+    device = torch.cuda.get_device_name(0) if ltx_workbench_enabled and torch.cuda.is_available() else device_str
     return {
-        "device": device_str,
+        "device": device,
         "has_cuda": torch.cuda.is_available(),
         "gpu_name": torch.cuda.get_device_name(0) if torch.cuda.is_available() else "N/A",
+        "ltx_available": ltx_workbench_enabled,
     }
+
+
+class StudentRequest(BaseModel):
+    prompt: str = Field(min_length=1, max_length=1000)
+    seed: int = Field(default=42, ge=0, le=99999)
+    dialogue: str = Field(default="", max_length=160)
+    ambience: bool = True
+
+
+def run_student(prompt, seed):
+    with TemporaryDirectory() as folder:
+        result = Path(folder) / "result.json"
+        command = [str(STUDENT_RUNTIME), "-B", str(ROOT / "reference_hd10.py"), "--ternary-blocks", "0",
+                   f"--prompt={prompt}", "--seed", str(seed), "--result-json", str(result)]
+        process = subprocess.run(command, cwd=ROOT, env=os.environ | {"OMP_NUM_THREADS": "4", "PYTHONIOENCODING": "utf-8"},
+                                 capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=900,
+                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        if process.returncode:
+            raise RuntimeError((process.stderr or process.stdout)[-4000:])
+        video = json.loads(result.read_text(encoding="utf-8"))
+        name = video["filename"]
+        if Path(name).name != name or not name.endswith(".mp4") or not (OUTPUT_DIR / name).is_file():
+            raise RuntimeError("Student did not produce a valid MP4")
+        return video | {"video_url": f"/outputs/{name}", "device": torch.cuda.get_device_name(0)}
+
+
+@app.post("/generate/student")
+def generate_student(options: StudentRequest):
+    prompt = options.prompt.strip()
+    if not prompt or "\0" in prompt:
+        raise HTTPException(422, "请输入有效的提示词。")
+    # ponytail: reject ideographs known to lose semantics; use tokenizer-level validation if more languages are enabled.
+    if any(unicode_name(char, "").startswith("CJK ") for char in prompt):
+        raise HTTPException(422, "当前文本编码器不支持中文提示词，请改用英文描述。")
+    dialogue = options.dialogue.strip()
+    if "\0" in dialogue or (dialogue and not any(char.isalnum() for char in dialogue)):
+        raise HTTPException(422, "请输入有效的对白。")
+    if not ltx_workbench_enabled:
+        raise HTTPException(503, "未启用 LTX 720P 工作台。")
+    if not gpu_lock.acquire(blocking=False):
+        raise HTTPException(409, "显卡正在生成其他视频，请稍后重试。")
+    try:
+        scene = scene_sound(prompt) if options.ambience else None
+        ambient = AMBIENCE / f"{scene}.ogg" if scene else None
+        if ambient is not None and not ambient.is_file():
+            scene = ambient = None
+        with TemporaryDirectory() as folder:
+            voice = Path(folder) / "dialogue.wav" if dialogue else None
+            if voice is not None:
+                synthesize_dialogue(dialogue, voice)
+                try:
+                    dialogue_speed(voice, 10)
+                except ValueError as exc:
+                    raise HTTPException(422, "这句对白无法在 10 秒内自然读完，请缩短台词。") from exc
+            video = run_student(prompt, options.seed)
+            if ambient or voice:
+                mux_audio(OUTPUT_DIR / video["filename"], ambient, voice, video["count"] / video["fps"])
+        return video | {"prompt": prompt, "seed": options.seed, "audio": {"scene": scene, "dialogue": bool(dialogue)}}
+    except subprocess.TimeoutExpired as exc:
+        raise HTTPException(504, "生成超时。请关闭占用显卡的程序后重试。") from exc
+    except (OSError, ValueError, RuntimeError, KeyError, subprocess.CalledProcessError) as exc:
+        logging.getLogger("uvicorn.error").exception("Video or audio generation failed")
+        raise HTTPException(503, "视频或音频生成失败。请检查本机模型、语音包和 FFmpeg。") from exc
+    finally:
+        gpu_lock.release()
 
 
 @app.get("/outputs/{filename}")
@@ -281,7 +363,7 @@ async def download_output(filename: str):
 
 
 @app.get("/generate")
-async def generate(
+def generate(
     frames: int = Query(16, ge=4, le=48),
     w: int = Query(640, ge=64, le=1280),
     h: int = Query(384, ge=64, le=720),
@@ -293,8 +375,12 @@ async def generate(
     dynamic_threshold: float = Query(0.0, ge=0.0, le=0.999),
 ):
     global model, text_encoder, device_str
+    if ltx_workbench_enabled:
+        raise HTTPException(410, "此工作台不提供 Trivita 实验生成，请刷新页面。")
     if model is None:
         return {"error": "模型未加载，请等待服务器完全启动后再试"}
+    if not gpu_lock.acquire(blocking=False):
+        raise HTTPException(409, "显卡正在生成其他视频，请稍后重试。")
 
     try:
         start = time.perf_counter()
@@ -302,16 +388,11 @@ async def generate(
 
         generator = torch.Generator(device=device).manual_seed(seed)
 
-        if text_encoder is not None:
+        with torch.inference_mode():
             prompt_embeds = text_encoder.encode([prompt], device=device)
-        else:
-            cross_dim = model.unet.cross_attention_dim or model.unet.model_channels
-            prompt_embeds = torch.zeros(1, 77, cross_dim, device=device)
-        negative_prompt_embeds = torch.zeros_like(prompt_embeds)
 
         output = model.generate(
             prompt_embeds=prompt_embeds,
-            negative_prompt_embeds=negative_prompt_embeds,
             height=h, width=w, num_frames=frames,
             num_inference_steps=steps,
             guidance_scale=guidance,
@@ -321,36 +402,18 @@ async def generate(
             progress_bar=False,
         )
 
-        video = output.frames[0]
-        video = (video * 255).clamp(0, 255).cpu().numpy().astype(np.uint8)
-
         import cv2
-        os.makedirs(OUTPUT_DIR, exist_ok=True)
-        filename = f"video_{int(time.time())}_{seed}_{frames}f.mp4"
-        video_path = os.path.join(OUTPUT_DIR, filename)
-        writer = cv2.VideoWriter(
-            video_path,
-            cv2.VideoWriter_fourcc(*"mp4v"),
-            8,
-            (w, h),
-        )
-        if not writer.isOpened():
-            return {"error": "MP4 编码器初始化失败，请检查 OpenCV/系统编码器"}
+
+        filename = encode_mp4(output.frames, 8).name
+        video = output.frames[0].mul(255).round().to(torch.uint8).permute(0, 2, 3, 1).numpy()
 
         preview_frames = []
-        for t in range(video.shape[0]):
-            frame_rgb = video[t].transpose(1, 2, 0)
+        for frame_rgb in video:
             frame_bgr = cv2.cvtColor(frame_rgb, cv2.COLOR_RGB2BGR)
-            writer.write(frame_bgr)
             ok, encoded = cv2.imencode(".jpg", frame_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 82])
             if ok:
                 preview_frames.append(base64.b64encode(encoded.tobytes()).decode("ascii"))
-        writer.release()
-
         elapsed = time.perf_counter() - start
-
-        if device.type == "cuda":
-            torch.cuda.empty_cache()
 
         return {
             "video_url": f"/outputs/{filename}",
@@ -365,115 +428,33 @@ async def generate(
         import traceback
         traceback.print_exc()
         return {"error": str(e)}
+    finally:
+        gpu_lock.release()
 
 
-def load_model():
+DEFAULT_CHECKPOINT = ROOT / "checkpoints_production" / "video_model_ternary.pt"
+
+
+def load_model(checkpoint=DEFAULT_CHECKPOINT, device="auto", fp16=True):
     global model, text_encoder, device_str
-    print("正在加载视频生成大模型...")
-
-    if torch.cuda.is_available():
-        device = torch.device("cuda")
-        gpu_name = torch.cuda.get_device_name(0)
-        gpu_mem = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
-        device_str = f"CUDA: {gpu_name} ({gpu_mem:.1f}GB)"
-        print(f"  GPU: {gpu_name} ({gpu_mem:.1f} GB)")
-    else:
-        device = torch.device("cpu")
-        device_str = "CPU"
-        print("  未检测到 GPU，使用 CPU 模式（将非常慢）")
-
-    from trivita.model.diffusion import TernaryVideoDiffusion
-    from trivita.model.scheduler import DDIMScheduler
-    from trivita.model.unet import TernaryVideoUNet
-    from trivita.model.vae import TernaryVAE
-
-    loaded_checkpoint = False
-    for root in ("checkpoints_production", "checkpoints_open_pretrain", "checkpoints_text", "checkpoints"):
-        if loaded_checkpoint:
-            break
-        for name in ("video_model_ternary.pt", "legacy_ternary.pt"):
-            ckpt_path = os.path.join(root, name)
-            if not os.path.exists(ckpt_path):
-                continue
-            ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
-            ckpt_args = ckpt.get("args", {}) if isinstance(ckpt, dict) else {}
-            latent_channels = int(ckpt_args.get("latent_channels", 4))
-            num_frames = int(ckpt_args.get("num_frames", 16))
-            model_channels = int(ckpt_args.get("model_channels", 320))
-            text_dim = int(ckpt_args.get("text_dim", ckpt_args.get("cross_attention_dim", 320)))
-            vae_base = int(ckpt_args.get("vae_base_channels", 64))
-            channel_mult = tuple(int(x.strip()) for x in str(ckpt_args.get("channel_mult", "1,2,4,4")).split(",") if x.strip())
-            attention_levels = tuple(int(x.strip()) for x in str(ckpt_args.get("attention_levels", "1,2,3")).split(",") if x.strip())
-            num_res_blocks = int(ckpt_args.get("num_res_blocks", 2))
-
-            vae = TernaryVAE(in_channels=3, latent_channels=latent_channels, base_channels=vae_base)
-            unet = TernaryVideoUNet(
-                in_channels=latent_channels,
-                out_channels=latent_channels,
-                model_channels=model_channels,
-                num_frames=num_frames,
-                channel_mult=channel_mult,
-                num_res_blocks=num_res_blocks,
-                attention_levels=attention_levels,
-                cross_attention_dim=text_dim,
-            )
-            model = TernaryVideoDiffusion(
-                vae=vae,
-                unet=unet,
-                latent_channels=latent_channels,
-                num_frames=num_frames,
-                cross_attention_dim=text_dim,
-            ).to(device).eval()
-            model.vae_scale_factor = 16
-            model.vae_scaling_factor = float(ckpt_args.get("latent_scaling_factor", 0.18215))
-            state = ckpt.get("model", ckpt) if isinstance(ckpt, dict) else ckpt
-            incompatible = model.load_state_dict(state, strict=False)
-            critical_missing = [k for k in incompatible.missing_keys if ".skip_proj." in k]
-            if critical_missing:
-                raise RuntimeError("检查点缺少跳连对齐权重，请使用修复后的检查点重新导出。")
-            train_timesteps = int(ckpt_args.get("num_train_timesteps", ckpt_args.get("num_inference_steps", 1000)))
-            prediction_type = ckpt_args.get("prediction_type", "v_prediction")
-            model.scheduler = DDIMScheduler(
-                num_train_timesteps=train_timesteps,
-                beta_start=0.00085,
-                beta_end=0.012,
-                prediction_type=prediction_type,
-            )
-            print(f"  已加载检查点: {ckpt_path}")
-            loaded_checkpoint = True
-            break
-
-    if not loaded_checkpoint:
-        model = TernaryVideoDiffusion(cross_attention_dim=320).to(device).eval()
-
-    text_encoder = None
-    ckpt_args = ckpt.get("args", {}) if loaded_checkpoint and isinstance(ckpt, dict) else {}
-    for root in ("checkpoints_production", "checkpoints_open_pretrain", "checkpoints_text", "checkpoints"):
-        text_path = os.path.join(root, "text_encoder.pt")
-        if not os.path.exists(text_path):
-            continue
-        try:
-            from trivita.training.text_encoder import TextEncoderWithTokenizer
-            text_encoder = TextEncoderWithTokenizer(
-                max_length=int(ckpt_args.get("max_text_length", 77)),
-                dim=int(ckpt_args.get("text_dim", 320)),
-                num_layers=int(ckpt_args.get("text_layers", 4)),
-                num_heads=int(ckpt_args.get("text_heads", 8)),
-            ).to(device).eval()
-            text_ckpt = torch.load(text_path, map_location=device, weights_only=False)
-            text_encoder.load_state_dict(text_ckpt.get("model", text_ckpt) if isinstance(text_ckpt, dict) else text_ckpt, strict=False)
-            print(f"  已加载文本编码器: {text_path}")
-            break
-        except Exception as exc:
-            print(f"  文本编码器加载失败，使用零条件: {exc}")
-            text_encoder = None
-
-    print(f"  模型加载完成 - 设备: {device_str}")
+    model, text_encoder = load_checkpoint(checkpoint, device, fp16)
+    device_str = torch.cuda.get_device_name(model.device) if model.device.type == "cuda" else "CPU"
     return model
 
 
 if __name__ == "__main__":
-    load_model()
-    print(f"\n服务地址: http://127.0.0.1:8899")
-    print(f"按 Ctrl+C 停止服务\n")
-    uvicorn.run(app, host="0.0.0.0", port=8899, log_level="warning")
+    parser = argparse.ArgumentParser(description="Trivita local demo")
+    parser.add_argument("--checkpoint", type=Path, default=DEFAULT_CHECKPOINT)
+    parser.add_argument("--device", choices=("auto", "cuda", "cpu"), default="auto")
+    parser.add_argument("--fp32", action="store_true")
+    parser.add_argument("--ltx-workbench", action="store_true", help="Enable the local LTX 720p/10s floating-point quality baseline")
+    parser.add_argument("--student", type=Path, help="Deprecated alias for --ltx-workbench; the student weights are not used")
+    parser.add_argument("--port", type=int, default=8899)
+    args = parser.parse_args()
+    if args.ltx_workbench or args.student is not None:
+        if (args.student is not None and not args.student.is_file()) or not STUDENT_RUNTIME.is_file() or not torch.cuda.is_available():
+            parser.error("--ltx-workbench requires the local LTX runtime and CUDA; --student is an optional legacy alias")
+        ltx_workbench_enabled = True
+    if not ltx_workbench_enabled:
+        load_model(args.checkpoint, args.device, fp16=not args.fp32)
+    uvicorn.run(app, host="127.0.0.1", port=args.port)

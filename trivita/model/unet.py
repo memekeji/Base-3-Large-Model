@@ -31,7 +31,7 @@ class TernaryTimestepEmbedding(nn.Module):
         return embedding
 
     def forward(self, t):
-        emb = self.timestep_embedding(t, self.frequency_embedding_size)
+        emb = self.timestep_embedding(t, self.frequency_embedding_size).to(self.linear_1.weight.dtype)
         emb = self.act(self.linear_1(emb))
         emb = self.linear_2(emb)
         return emb

@@ -1,27 +1,26 @@
 import torch, math
 import torch.nn as nn
 import torch.nn.functional as F
-from .tensor import TernaryTensor, _float_to_ternary
+from .tensor import _float_to_ternary
 
 class TernaryLinear(nn.Module):
-    def __init__(self, in_features, out_features, bias=True, scale_init=1.0):
+    def __init__(self, in_features, out_features, bias=True):
         super().__init__()
         self.in_features = in_features
         self.out_features = out_features
         weight = torch.empty(out_features, in_features)
         nn.init.kaiming_uniform_(weight, a=math.sqrt(5))
         d, s = _float_to_ternary(weight)
-        self.register_buffer("weight_data", d.clone())
+        self.register_buffer("weight_data", d)
         self.register_buffer("weight_scale_val", torch.tensor(s))
         if bias:
-            fan_in, _ = nn.init._calculate_fan_in_and_fan_out(torch.empty(out_features, in_features))
-            bound = 1.0 / math.sqrt(fan_in) if fan_in > 0 else 0.1
+            bound = 1.0 / math.sqrt(in_features)
             self.bias = nn.Parameter(torch.empty(out_features).uniform_(-bound, bound))
         else:
             self.register_parameter("bias", None)
 
     def forward(self, input):
-        w = self.weight_data.float() * self.weight_scale_val
+        w = self.weight_data.to(input.dtype).mul_(self.weight_scale_val)
         return F.linear(input, w, self.bias)
 
 
@@ -33,7 +32,7 @@ class TernaryConv2d(nn.Module):
         weight = torch.empty(out_channels, in_channels // groups, kH[0], kH[1])
         nn.init.kaiming_uniform_(weight, a=math.sqrt(5))
         d, s = _float_to_ternary(weight)
-        self.register_buffer("weight_data", d.clone())
+        self.register_buffer("weight_data", d)
         self.register_buffer("weight_scale_val", torch.tensor(s))
         if bias:
             fan_in = in_channels * kH[0] * kH[1] // groups
@@ -43,7 +42,7 @@ class TernaryConv2d(nn.Module):
             self.register_parameter("bias", None)
 
     def forward(self, input):
-        w = self.weight_data.float() * self.weight_scale_val
+        w = self.weight_data.to(input.dtype).mul_(self.weight_scale_val)
         return F.conv2d(input, w, self.bias, stride=self.stride, padding=self.padding, dilation=self.dilation, groups=self.groups)
 
 
@@ -76,7 +75,6 @@ class TernaryAttention(nn.Module):
         self.dim = dim; self.num_heads = num_heads
         self.head_dim = head_dim or dim // num_heads
         self.inner_dim = self.head_dim * num_heads
-        self.scale = self.head_dim ** -0.5
         self.to_q = TernaryLinear(dim, self.inner_dim, bias=False)
         kv_dim = context_dim if context_dim is not None else dim
         self.to_k = TernaryLinear(kv_dim, self.inner_dim, bias=False)
@@ -90,24 +88,13 @@ class TernaryAttention(nn.Module):
         q = self.to_q(x).reshape(B, L, self.num_heads, self.head_dim).permute(0, 2, 1, 3)
         k = self.to_k(context).reshape(B, -1, self.num_heads, self.head_dim).permute(0, 2, 1, 3)
         v = self.to_v(context).reshape(B, -1, self.num_heads, self.head_dim).permute(0, 2, 1, 3)
-        attn = (q @ k.transpose(-2, -1)) * self.scale
-        if mask is not None: attn = attn + mask
-        attn = attn.softmax(dim=-1)
-        attn = self.dropout(attn)
-        out = (attn @ v).transpose(1, 2).reshape(B, L, self.inner_dim)
+        if mask is not None and mask.ndim == 1:
+            mask = mask.unsqueeze(0)
+        out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask,
+                                              dropout_p=self.dropout.p if self.training else 0.0)
+        out = out.transpose(1, 2).reshape(B, L, self.inner_dim)
         return self.to_out(out)
 
 
 class TernarySiLU(nn.Module):
     def forward(self, x): return F.silu(x)
-
-
-class TernaryEmbedding(nn.Module):
-    def __init__(self, num_embeddings, embedding_dim):
-        super().__init__()
-        self.num_embeddings = num_embeddings
-        self.embedding_dim = embedding_dim
-        self.weight = nn.Parameter(torch.randn(num_embeddings, embedding_dim) * 0.02)
-
-    def forward(self, x):
-        return F.embedding(x, self.weight)

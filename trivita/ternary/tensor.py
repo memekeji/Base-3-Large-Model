@@ -1,6 +1,4 @@
 import torch
-import torch.nn as nn
-from typing import Optional
 
 class TernaryTensor:
     """Balanced ternary tensor: values in {-1, 0, +1}, stored as int8 + float32 scale."""
@@ -26,8 +24,12 @@ class TernaryTensor:
         return f"TernaryTensor(shape={list(self._data.shape)}, scale={self.scale:.4f})"
 
 
+def ternary_values(tensor):
+    scale = tensor.abs().mean()
+    scale = torch.where(scale < 1e-8, 0.01, scale)
+    return (tensor / scale).round().clamp_(-1, 1), scale
+
+
 def _float_to_ternary(tensor: torch.Tensor) -> tuple:
-    s = tensor.abs().mean().item()
-    if s < 1e-8: s = 0.01
-    q = (tensor / s).round().clamp(-1, 1)
-    return q.to(torch.int8), s
+    values, scale = ternary_values(tensor)
+    return values.to(torch.int8), scale.item()
